@@ -99,3 +99,11 @@ jobs:
           docker rm "$id" > /dev/null
           docker build -f Dockerfile.dist -t commitward:dist . || docker build -f Dockerfile.dist -t commitward:dist .
           bash tests/container_documented_path.sh commitward:dist
+
+  sign-release-selftest:
+    # Runs ci/sign-release.sh against dummy archives with a stand-in cosign.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: self-test release checksums and signing
+        run: ci/sign-release-test.sh
