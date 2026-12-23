@@ -219,3 +219,65 @@ fn a_diff_git_cannot_make_is_reported() {
     let (code, stderr) = run(&repo.0, &["--strict"]);
     assert_eq!(code, Some(2), "{stderr}");
 }
+
+/// The limit counts what git has to read: both sides of a change, and nothing for a file whose
+/// content stays the same or gives way to a submodule.
+#[test]
+fn the_binary_limit_counts_the_content_that_changes() {
+    let old = "\0".repeat(20 * 1024 * 1024);
+    let repo = staged("both-sides", &[("a.bin", &old)]);
+    git(&repo.0, &["commit", "-q", "-m", "a.bin"]);
+    std::fs::write(repo.0.join("a.bin"), format!("{old}\n")).expect("write a.bin");
+    git(&repo.0, &["add", "a.bin"]);
+    assert_eq!(run(&repo.0, &["--strict"]).0, Some(2));
+
+    git(&repo.0, &["reset", "-q", "--hard"]);
+    git(&repo.0, &["update-index", "--chmod=+x", "a.bin"]);
+    let (code, stderr) = run(&repo.0, &["--strict"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    git(&repo.0, &["reset", "-q", "--hard"]);
+    let gitlink = "160000,1111111111111111111111111111111111111111,a.bin";
+    git(&repo.0, &["update-index", "--cacheinfo", gitlink]);
+    let (code, stderr) = run(&repo.0, &["--strict"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    git(&repo.0, &["commit", "-q", "-m", "submodule"]);
+    std::fs::write(repo.0.join("a.bin"), format!("\0\n{MARKED}")).expect("write a.bin");
+    git(&repo.0, &["update-index", "a.bin"]);
+    assert_eq!(run(&repo.0, &[]).0, Some(2));
+}
+
+#[test]
+fn a_pathspec_setting_does_not_stop_the_binary_read() {
+    let repo = staged("pathspecs", &[("a.bin", &format!("\0\n{MARKED}"))]);
+    for name in ["GLOB", "NOGLOB", "ICASE", "LITERAL"] {
+        let name = format!("GIT_{name}_PATHSPECS");
+        assert_eq!(exit_code(&repo.0, &[(&name, "1")]), Some(2), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_binary_file_whose_name_is_not_utf8_is_reported() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = staged("name", &[("a.bin", "\0\n")]);
+    let out = hermetic("git", &repo.0)
+        .args(["rev-parse", ":a.bin"])
+        .output()
+        .expect("git runs");
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut entry = format!("100644,{oid},").into_bytes();
+    entry.extend(b"caf\xe9.bin");
+    let added = hermetic("git", &repo.0)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(OsStr::from_bytes(&entry))
+        .status()
+        .expect("git runs");
+    assert!(added.success());
+    let (code, stderr) = run(&repo.0, &["--strict"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("caf\u{fffd}.bin"), "{stderr}");
+}

@@ -209,7 +209,8 @@ added lines were never scanned against the denylist and the run exited 0 like an
 stripped — trimming all trailing whitespace ate a space belonging to the path itself. `--no-renames` is deliberate — a rename of a guarded
 file surfaces as delete-old + add-new, so a guard on the *old* path still fires.
 Color, prefix, external diff, textconv and submodule settings, and the attributes that mark a file
-as binary, do not hide a change from the checkpoints. Files git treats as binary are read as text
+as binary, do not hide a change from the checkpoints. The file's own bytes are what is matched:
+text that only a textconv filter would produce, such as decoded UTF-16, is not. Files git treats as binary are read as text
 too, smallest first, up to 32 MiB per run (old and new content together). Whatever is not read,
 because it is over that limit or because `git diff` failed, is named in a warning on stderr and in
 `warnings`; path checkpoints still see every file. A caller that builds the `diff` of a `gate` request itself should pass the same

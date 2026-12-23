@@ -982,7 +982,7 @@ fn read_added_lines(
 }
 
 /// The files in the change that git shows no lines for, smallest first as far as
-/// [`BINARY_TEXT_LIMIT`] goes, and the ones beyond it. Deleted files add nothing and are left out.
+/// [`BINARY_TEXT_LIMIT`] goes, and the ones beyond it. A deletion or a mode change adds no content.
 fn binary_files(
     cwd: &Path,
     base: Option<&str>,
@@ -992,38 +992,37 @@ fn binary_files(
     let out = run_git_diff(cwd, base, &args, &[], strict)?;
     // NUL-terminated: `:MODE MODE OLD NEW STATUS`, then its path; and `ADDED<tab>DELETED<tab>PATH`,
     // with `-` for both counts when the file is binary.
-    let mut blobs: HashMap<&str, [&str; 2]> = HashMap::new();
-    let mut binary: Vec<&str> = Vec::new();
+    let mut changed: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut binary: HashSet<&str> = HashSet::new();
     let mut fields = out.split('\0');
     while let Some(field) = fields.next() {
         if let Some(entry) = field.strip_prefix(':') {
             let entry: Vec<&str> = entry.split(' ').collect();
-            if let (Some(path), &[_, _, old, new, _]) = (fields.next(), entry.as_slice()) {
-                blobs.insert(path, [old, new]);
+            if let (Some(path), &[old_mode, new_mode, old, new, _]) =
+                (fields.next(), entry.as_slice())
+            {
+                // A side that is absent or a submodule has no content of its own.
+                let is_file = |mode: &str| !matches!(mode, "000000" | "160000");
+                if is_file(new_mode) && old != new {
+                    let old = is_file(old_mode).then_some(old);
+                    changed.insert(path, old.into_iter().chain([new]).collect());
+                }
             }
         } else if let Some(path) = field.strip_prefix("-\t-\t") {
-            binary.push(path);
+            binary.insert(path);
         }
     }
-    let is_blob = |oid: &str| oid.bytes().any(|b| b != b'0');
-    binary.retain(|path| blobs.get(path).is_none_or(|[_, new]| is_blob(new)));
-    if binary.is_empty() {
+    changed.retain(|path, _| binary.contains(path));
+    if changed.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let wanted: Vec<&str> = binary
-        .iter()
-        .filter_map(|path| blobs.get(path))
-        .flatten()
-        .copied()
-        .filter(|oid| is_blob(oid))
-        .collect();
+    let wanted: Vec<&str> = changed.values().flatten().copied().collect();
     let sizes = blob_sizes(cwd, &wanted)?;
-    let mut sized: Vec<(u64, &str)> = binary
+    let mut sized: Vec<(u64, &str)> = changed
         .into_iter()
-        .map(|path| {
-            let sides = blobs.get(path).into_iter().flatten();
-            let size = sides
-                .filter(|oid| is_blob(oid))
+        .map(|(path, oids)| {
+            let size = oids
+                .iter()
                 .map(|oid| sizes.get(*oid).copied())
                 .try_fold(0u64, |sum, size| sum.checked_add(size?));
             // A name that is not UTF-8 cannot be handed back to git.
@@ -1086,6 +1085,10 @@ fn run_git_diff(
 ) -> std::io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
+    // git refuses `--literal-pathspecs` beside any of these.
+    for name in ["GLOB", "NOGLOB", "ICASE"] {
+        cmd.env_remove(format!("GIT_{name}_PATHSPECS"));
+    }
     cmd.args(["-c", "core.quotePath=false", "--literal-pathspecs", "diff"]);
     // Neither git's configuration nor the repo's attributes may colour, filter or replace what
     // the parsers read, hide a submodule from them, or change the prefix.
