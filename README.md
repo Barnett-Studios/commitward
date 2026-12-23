@@ -126,7 +126,8 @@ use commitward::{compile, detect, exit_class, load_checkpoints, merge};
 - a registry file exists but cannot be read or parsed;
 - a registry named with `--registry`, `$COMMITWARD_REGISTRY` or `--repo-registry` does not exist;
 - the merged registry does not compile;
-- `git diff` fails (not a repository, unknown base ref, git missing);
+- `git diff` fails (not a repository, unknown or empty base ref, git missing);
+- the change holds more than 32 MiB of files git treats as binary, which are not all read;
 - the `checkpoint-removed` guard is on and the base ref does not resolve. A `--cached` run in a
   repository with no commits yet is allowed.
 

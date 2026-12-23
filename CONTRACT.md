@@ -24,8 +24,10 @@ one stderr line, `commitward: BLOCKED (--strict): <reason>`. It blocks on exactl
    exist;
 3. a merged registry that does not compile;
 4. a failed `git diff --name-status` (not a repository, unknown base ref, git missing);
-5. a failed `git diff --unified=0`;
-6. a compiled `checkpoint_removed` guard whose base ref does not resolve to a commit.
+5. added lines that could not be read: a failed `git diff --unified=0`, or files git treats as
+   binary beyond the 32 MiB that are read;
+6. a compiled `checkpoint_removed` guard whose base ref does not resolve to a commit;
+7. an empty `--base`.
 
 It still allows: an absent registry at a default location (the compiled-in baseline, or no repo
 rules); `--cached` in a repository with no commits yet; and everything under
@@ -206,9 +208,11 @@ added lines were never scanned against the denylist and the run exited 0 like an
 (commitward#3). A `+++` header's trailing tab is git's own path delimiter and exactly one is
 stripped — trimming all trailing whitespace ate a space belonging to the path itself. `--no-renames` is deliberate — a rename of a guarded
 file surfaces as delete-old + add-new, so a guard on the *old* path still fires.
-Git's configuration and the repository's attributes do not change what is checked: every file is
-diffed as text, binary ones and submodules included, without color, external diff programs or
-textconv filters. A caller that builds the `diff` of a `gate` request itself should pass the same
+Color, prefix, external diff, textconv and submodule settings, and the attributes that mark a file
+as binary, do not hide a change from the checkpoints. Files git treats as binary are read as text
+too, smallest first, up to 32 MiB per run (old and new content together). Whatever is not read,
+because it is over that limit or because `git diff` failed, is named in a warning on stderr and in
+`warnings`; path checkpoints still see every file. A caller that builds the `diff` of a `gate` request itself should pass the same
 options: `--no-color --no-ext-diff --no-textconv --text --ignore-submodules=none --dst-prefix=b/`.
 
 **Off switch:** `COMMITWARD_HITL=off` → exit 0 unconditionally. Also honoured by the `gate`

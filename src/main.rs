@@ -6,10 +6,10 @@
 //! gate never blocks on its own failure. The one exception is opt-in: under
 //! `--strict`, a check that could not run exits 2.
 
-use std::collections::HashSet;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use commitward::gitdiff::{parse_added_lines, parse_name_status};
 use commitward::{
@@ -680,15 +680,13 @@ fn run() -> i32 {
             return 0;
         }
     };
-    let added = match git_diff_unified0(&repo_root, base_or_cached, strict) {
-        Ok(out) => parse_added_lines(&out),
-        Err(e) => {
-            if strict {
-                blocked.push(first_line(&e.to_string()));
-            }
-            Default::default()
-        }
-    };
+    if strict && !cached && base_ref.is_empty() {
+        blocked.push("--base is empty, so there is no change to check".to_string());
+    }
+    let (added, unread) = read_added_lines(&repo_root, base_or_cached, strict);
+    if strict {
+        blocked.extend(unread.iter().cloned());
+    }
 
     // ── Base checkpoint names for checkpoint-removed detection. ─────────────
     // Read each registry as it stood at the base ref; a checkpoint that exists at base but
@@ -822,6 +820,7 @@ fn run() -> i32 {
     } else if let Some(w) = guard_unverified_warning {
         warnings.push(w);
     }
+    warnings.extend(unread);
     for w in &warnings {
         eprintln!("commitward: WARNING {w} (fail-open: continuing)");
     }
@@ -921,31 +920,179 @@ fn git_toplevel() -> Result<PathBuf, String> {
     }
 }
 
+/// How much of the files git calls binary is read as text in one run: old and new side, in bytes.
+const BINARY_TEXT_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// How many paths one `git diff` is given, so that the command line stays within every system's
+/// limit.
+const PATHS_PER_DIFF: usize = 200;
+
+/// The lines the change adds, by file, and one message for each part that could not be read.
+///
+/// git shows no lines for a file it calls binary, be it for its content, its size or an attribute.
+/// Those are diffed a second time as text, apart from the rest: git gives up on a file of about
+/// 1 GiB, and that must not cost the lines of the others.
+fn read_added_lines(
+    cwd: &Path,
+    base: Option<&str>,
+    strict: bool,
+) -> (HashMap<String, Vec<String>>, Vec<String>) {
+    let mut unread = Vec::new();
+    let mut added = HashMap::new();
+    let mut read =
+        |args: &[&str], paths: &[&str]| match run_git_diff(cwd, base, args, paths, strict) {
+            Ok(out) => added.extend(parse_added_lines(&out)),
+            Err(e) => unread.push(format!(
+                "content checkpoints did not read the whole change: {}",
+                first_line(&e.to_string())
+            )),
+        };
+    read(&["--unified=0"], &[]);
+    let (binaries, skipped) = match binary_files(cwd, base, strict) {
+        Ok(found) => found,
+        Err(e) => {
+            unread.push(format!(
+                "content checkpoints did not read the binary files: {}",
+                first_line(&e.to_string())
+            ));
+            return (added, unread);
+        }
+    };
+    for paths in binaries.chunks(PATHS_PER_DIFF) {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        read(&["--unified=0", "--text"], &paths);
+    }
+    if !skipped.is_empty() {
+        const NAMED: usize = 5;
+        let more = skipped.len().saturating_sub(NAMED);
+        unread.push(format!(
+            "content checkpoints did not read {} file(s) git treats as binary (at most {} MiB of \
+             them are read): {}{}",
+            skipped.len(),
+            BINARY_TEXT_LIMIT / (1024 * 1024),
+            skipped[..skipped.len() - more].join(", "),
+            if more == 0 {
+                String::new()
+            } else {
+                format!(" and {more} more")
+            }
+        ));
+    }
+    (added, unread)
+}
+
+/// The files in the change that git shows no lines for, smallest first as far as
+/// [`BINARY_TEXT_LIMIT`] goes, and the ones beyond it. Deleted files add nothing and are left out.
+fn binary_files(
+    cwd: &Path,
+    base: Option<&str>,
+    strict: bool,
+) -> std::io::Result<(Vec<String>, Vec<String>)> {
+    let args = ["--raw", "--numstat", "-z", "--no-abbrev"];
+    let out = run_git_diff(cwd, base, &args, &[], strict)?;
+    // NUL-terminated: `:MODE MODE OLD NEW STATUS`, then its path; and `ADDED<tab>DELETED<tab>PATH`,
+    // with `-` for both counts when the file is binary.
+    let mut blobs: HashMap<&str, [&str; 2]> = HashMap::new();
+    let mut binary: Vec<&str> = Vec::new();
+    let mut fields = out.split('\0');
+    while let Some(field) = fields.next() {
+        if let Some(entry) = field.strip_prefix(':') {
+            let entry: Vec<&str> = entry.split(' ').collect();
+            if let (Some(path), &[_, _, old, new, _]) = (fields.next(), entry.as_slice()) {
+                blobs.insert(path, [old, new]);
+            }
+        } else if let Some(path) = field.strip_prefix("-\t-\t") {
+            binary.push(path);
+        }
+    }
+    let is_blob = |oid: &str| oid.bytes().any(|b| b != b'0');
+    binary.retain(|path| blobs.get(path).is_none_or(|[_, new]| is_blob(new)));
+    if binary.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let wanted: Vec<&str> = binary
+        .iter()
+        .filter_map(|path| blobs.get(path))
+        .flatten()
+        .copied()
+        .filter(|oid| is_blob(oid))
+        .collect();
+    let sizes = blob_sizes(cwd, &wanted)?;
+    let mut sized: Vec<(u64, &str)> = binary
+        .into_iter()
+        .map(|path| {
+            let sides = blobs.get(path).into_iter().flatten();
+            let size = sides
+                .filter(|oid| is_blob(oid))
+                .map(|oid| sizes.get(*oid).copied())
+                .try_fold(0u64, |sum, size| sum.checked_add(size?));
+            // A name that is not UTF-8 cannot be handed back to git.
+            let known = size.filter(|_| !path.contains('\u{fffd}'));
+            (known.unwrap_or(u64::MAX), path)
+        })
+        .collect();
+    sized.sort_unstable();
+    let (mut readable, mut skipped, mut total) = (Vec::new(), Vec::new(), 0u64);
+    for (size, path) in sized {
+        total = total.saturating_add(size);
+        if total <= BINARY_TEXT_LIMIT {
+            readable.push(path.to_string());
+        } else {
+            skipped.push(path.to_string());
+        }
+    }
+    Ok((readable, skipped))
+}
+
+/// The size of each blob in `oids` that git has.
+fn blob_sizes(cwd: &Path, oids: &[&str]) -> std::io::Result<HashMap<String, u64>> {
+    let mut child = Command::new("git")
+        .current_dir(cwd)
+        .args(["cat-file", "--batch-check=%(objectname) %(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let request = oids.join("\n") + "\n";
+    // Written beside the read: git answers as it goes, and a full pipe would stop both.
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.map(|mut pipe| pipe.write_all(request.as_bytes())));
+        child.wait_with_output()
+    })?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("git cat-file failed"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(oid, size)| Some((oid.to_string(), size.parse().ok()?)))
+        .collect())
+}
+
 fn git_diff_name_status(cwd: &Path, base: Option<&str>, strict: bool) -> std::io::Result<String> {
-    run_git_diff(cwd, base, "--name-status", strict)
+    run_git_diff(cwd, base, &["--name-status"], &[], strict)
 }
 
-fn git_diff_unified0(cwd: &Path, base: Option<&str>, strict: bool) -> std::io::Result<String> {
-    run_git_diff(cwd, base, "--unified=0", strict)
-}
-
-/// Shell `git diff` with the same flags commitward uses: `--no-renames`
-/// (renames surface as D+A so a guarded *old* path still fires) and
+/// Shell `git diff` over the change, or over `paths` in it, with the same flags commitward uses:
+/// `--no-renames` (renames surface as D+A so a guarded *old* path still fires) and
 /// `--diff-filter=ACDMRT`. Unless `strict`, `unknown/bad revision` degrades to empty output.
 fn run_git_diff(
     cwd: &Path,
     base: Option<&str>,
-    mode: &str,
+    format: &[&str],
+    paths: &[&str],
     strict: bool,
 ) -> std::io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
-    cmd.args(["-c", "core.quotePath=false"]);
-    // Neither git's configuration nor the repo's attributes may change what the parsers see:
-    // every file is diffed as text and unfiltered, submodules included, under a fixed prefix.
-    cmd.args(["diff", mode, "--diff-filter=ACDMRT", "--no-renames"]);
-    cmd.args(["--no-color", "--no-ext-diff", "--no-textconv", "--text"]);
+    cmd.args(["-c", "core.quotePath=false", "--literal-pathspecs", "diff"]);
+    // Neither git's configuration nor the repo's attributes may colour, filter or replace what
+    // the parsers read, hide a submodule from them, or change the prefix.
+    cmd.args(["--diff-filter=ACDMRT", "--no-renames"]);
+    cmd.args(["--no-color", "--no-ext-diff", "--no-textconv"]);
     cmd.args(["--ignore-submodules=none", "--dst-prefix=b/"]);
+    cmd.args(format);
     match base {
         None => {
             cmd.arg("--cached");
@@ -954,6 +1101,7 @@ fn run_git_diff(
             cmd.arg(format!("{r}..HEAD"));
         }
     }
+    cmd.arg("--").args(paths);
     let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -961,7 +1109,8 @@ fn run_git_diff(
             return Ok(String::new());
         }
         return Err(std::io::Error::other(format!(
-            "git diff {mode} failed: {}",
+            "git diff {} failed: {}",
+            format.first().unwrap_or(&""),
             stderr.trim()
         )));
     }

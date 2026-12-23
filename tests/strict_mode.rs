@@ -342,6 +342,12 @@ fn an_unknown_base_ref_blocks() {
 
 /// A missing blob leaves the changed-file list readable and the unified diff not.
 #[test]
+fn an_empty_base_ref_blocks() {
+    let (tmp, _) = repo("empty-base");
+    assert_strict_blocks(&tmp.0, &[], &["--base", ""], 0, &["--base is empty"]);
+}
+
+#[test]
 fn a_failed_unified_diff_blocks() {
     let (tmp, base) = repo("no-blob");
     let d = &tmp.0;

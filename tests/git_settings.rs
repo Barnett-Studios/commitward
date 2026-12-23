@@ -138,3 +138,84 @@ fn a_path_checkpoint_fires_on_a_submodule_git_is_told_to_ignore() {
     assert_eq!(exit_code(&repo.0, &[]), Some(2));
     assert_eq!(exit_code(&repo.0, &env), Some(2));
 }
+
+/// Every binary name is handed back to git, more of them than one command is given, and names
+/// that git would read as a pattern.
+#[test]
+fn a_content_checkpoint_fires_in_any_of_many_binary_files() {
+    let plain: Vec<String> = (0..205).map(|n| format!("{n:03}.bin")).collect();
+    let mut files: Vec<(&str, &str)> = plain.iter().map(|n| (n.as_str(), "\0\n")).collect();
+    files.push((".gitattributes", "*.sh -diff\n"));
+    for name in [":(exclude)a.sh", "[z] *.sh", "caf\u{e9} \"b\".sh"] {
+        let mut files = files.clone();
+        files.push((name, "echo ok\n"));
+        let harmless = staged("many-control", &files);
+        assert_eq!(exit_code(&harmless.0, &[]), Some(0), "{name}, harmless");
+        files.pop();
+        files.push((name, MARKED));
+        let guarded = staged("many", &files);
+        assert_eq!(exit_code(&guarded.0, &[]), Some(2), "{name}");
+    }
+}
+
+/// `(exit code, stderr)` of `commitward --cached` with `flags`.
+fn run(dir: &Path, flags: &[&str]) -> (Option<i32>, String) {
+    let out = hermetic(env!("CARGO_BIN_EXE_commitward"), dir)
+        .arg("--cached")
+        .args(flags)
+        .output()
+        .expect("commitward runs");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), stderr)
+}
+
+#[test]
+fn a_binary_file_over_the_limit_is_named_and_hides_nothing_else() {
+    let large = "\0".repeat(33 * 1024 * 1024);
+    let guarded = staged("large", &[("large.bin", &large), ("run.sh", MARKED)]);
+    let (code, stderr) = run(&guarded.0, &[]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("large.bin"), "{stderr}");
+
+    let small = format!("\0\n{MARKED}");
+    let beside = staged("large-beside", &[("a.bin", &large), ("b.bin", &small)]);
+    assert_eq!(run(&beside.0, &[]).0, Some(2));
+
+    let harmless = staged("large-control", &[("large.bin", &large)]);
+    let (code, stderr) = run(&harmless.0, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("WARNING") && stderr.contains("large.bin"));
+    let (code, stderr) = run(&harmless.0, &["--strict"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("BLOCKED (--strict)") && stderr.contains("large.bin"));
+
+    git(&harmless.0, &["commit", "-q", "-m", "large"]);
+    git(&harmless.0, &["rm", "-q", "large.bin"]);
+    let (code, stderr) = run(&harmless.0, &["--strict"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("large.bin"), "{stderr}");
+}
+
+#[test]
+fn a_diff_git_cannot_make_is_reported() {
+    let repo = staged(
+        "broken",
+        &[(".gitattributes", "*.sh diff=odd\n"), ("run.sh", MARKED)],
+    );
+    let old = "echo ok\n";
+    std::fs::write(repo.0.join("run.sh"), old).expect("write run.sh");
+    git(&repo.0, &["add", "run.sh"]);
+    git(&repo.0, &["commit", "-q", "-m", "run.sh"]);
+    std::fs::write(repo.0.join("run.sh"), format!("{old}{MARKED}")).expect("write run.sh");
+    git(&repo.0, &["add", "run.sh"]);
+    assert_eq!(run(&repo.0, &[]).0, Some(2));
+    git(&repo.0, &["config", "diff.odd.xfuncname", "["]);
+    let (code, stderr) = run(&repo.0, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("WARNING content checkpoints did not read"),
+        "{stderr}"
+    );
+    let (code, stderr) = run(&repo.0, &["--strict"]);
+    assert_eq!(code, Some(2), "{stderr}");
+}
