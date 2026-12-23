@@ -43,6 +43,9 @@ $ commitward --cached --commit-msg-file msg.txt; echo "exit $?"
 exit 1
 ```
 
+Exit 1 means every fired checkpoint is acknowledged. The git hook blocks only on exit 2, so this
+commit goes through.
+
 ## Install
 
 **1. Install the binary — the hook calls it, and is fail-open without it:**
@@ -180,7 +183,7 @@ registries **inlined**, so it needs no git, no network, and no mounts:
 $ printf '%s' '{"name_status":"M\tCLAUDE.md","commit_msg":"docs: x",
          "global_registry_yaml":"version: \"1\"\ncheckpoints:\n  - name: cm\n    summary: s\n    paths:\n      - CLAUDE\n"}' \
     | docker run --rm -i --network none ghcr.io/barnett-studios/commitward gate
-{"schema_version":"1","status":"ok","body":{"fired":[{"name":"cm",...}],"unacked":["cm"],"exit_class":2}}
+{"schema_version":"1","status":"ok","body":{"fired":[{"name":"cm",...}],"unacked":["cm"],"exit_class":2,...}}
 ```
 
 Request fields (all optional; evaluation fails open on absent inputs): `diff`, `name_status`
