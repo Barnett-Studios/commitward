@@ -171,5 +171,127 @@ out9="$( cd "$r7" && PATH="$stubdir:$minimal_path" bash "$installer" 2>&1 )"
 printf '%s' "$out9" | grep -q "will NOT run" \
   || fail "a hooksPath pointing somewhere else must still warn: $out9"
 
+# ── Case 10: without --strict the installed hook is these exact bytes ──────
+cat > "$root/default-hook" <<'EXPECTED'
+#!/usr/bin/env bash
+# managed-by: commitward
+# commitward HITL commit-msg hook. Fail-open by design: any problem (missing
+# binary, git error, unreadable registry) allows the commit; it blocks only on a
+# deliberate exit 2 — a fired, unacknowledged checkpoint. Disable with
+# COMMITWARD_HITL=off. Acknowledge a fire with a `HITL-ACK: <name> <reason>`
+# trailer in the commit message.
+[ "${COMMITWARD_HITL:-on}" = "off" ] && exit 0
+bin="$(command -v commitward 2>/dev/null || true)"
+[ -z "$bin" ] && exit 0
+"$bin" --cached --commit-msg-file "$1"
+[ "$?" = "2" ] && exit 2
+exit 0
+EXPECTED
+cmp -s "$root/default-hook" "$hook" || fail "the default hook changed"
+
+# ── Case 11: --strict before or after the directory, or with none ──────────
+for order in before after; do
+  d="$root/strict-$order"
+  if [ "$order" = before ]; then
+    bash "$installer" --strict "$d" >/dev/null 2>&1 || fail "--strict <dir> failed"
+  else
+    bash "$installer" "$d" --strict >/dev/null 2>&1 || fail "<dir> --strict failed"
+  fi
+  [ -x "$d/commit-msg" ] || fail "--strict $order the dir: no hook in $d"
+  grep -q -- '--strict --cached' "$d/commit-msg" || fail "--strict $order the dir: hook is not strict"
+done
+cmp -s "$root/strict-before/commit-msg" "$root/strict-after/commit-msg" \
+  || fail "argument order changed the strict hook"
+r8="$root/strict-repo"; mkdir -p "$r8"; ( cd "$r8" && git init -q )
+( cd "$r8" && bash "$installer" --strict >/dev/null 2>&1 )
+shook="$r8/.git/hooks/commit-msg"
+cmp -s "$shook" "$root/strict-before/commit-msg" || fail "--strict with no dir did not install"
+
+# ── Case 12: an unknown option is a usage error, not a directory ────────────
+r9="$root/badopt"; mkdir -p "$r9"; ( cd "$r9" && git init -q )
+for bad in --stric -x; do
+  rc=0; ( cd "$r9" && bash "$installer" "$bad" >/dev/null 2>&1 ) || rc=$?
+  [ "$rc" = 64 ] || fail "$bad: expected exit 64, got $rc"
+  [ -e "$r9/$bad" ] && fail "$bad was taken as a directory name"
+done
+[ -e "$r9/.git/hooks/commit-msg" ] && fail "a usage error still installed a hook"
+
+# ── Case 13: re-running switches mode, idempotently, with no backup ─────────
+r10="$root/switch"; mkdir -p "$r10"; ( cd "$r10" && git init -q )
+mhook="$r10/.git/hooks/commit-msg"
+for mode in default strict strict default; do
+  if [ "$mode" = strict ]; then
+    out="$( cd "$r10" && bash "$installer" --strict 2>&1 )"; want="$shook"
+  else
+    out="$( cd "$r10" && bash "$installer" 2>&1 )"; want="$root/default-hook"
+  fi
+  cmp -s "$want" "$mhook" || fail "switching to $mode did not install the $mode hook"
+  printf '%s' "$out" | grep -q "pre-commitward" && fail "switching mode was reported as foreign: $out"
+done
+[ -e "$mhook.pre-commitward" ] && fail "switching mode backed up our own hook"
+
+# ── Case 14: what each hook does with each way commitward can end ──────────
+fake="$root/fake"; mkdir -p "$fake"
+cat > "$fake/commitward" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" > "$FAKE_ARGS"
+[ "$FAKE_STATUS" = killed ] && kill -9 $$
+exit "$FAKE_STATUS"
+FAKE
+chmod +x "$fake/commitward"
+export FAKE_ARGS="$root/fake-args"
+: > "$root/msg"
+
+# run_hook <hook> <status> <PATH> [bash options...] → sets rc and err
+run_hook() {
+  local h="$1" status="$2" path="$3"; shift 3
+  rc=0
+  err="$(FAKE_STATUS="$status" PATH="$path" bash "$@" "$h" "$root/msg" 2>&1 >/dev/null)" || rc=$?
+}
+
+for opts in "" "-e"; do
+  for pair in 0:0 1:0 2:2 3:2 64:2 101:2 127:2 killed:2; do
+    status="${pair%:*}"; want="${pair#*:}"
+    run_hook "$shook" "$status" "$fake:$minimal_path" $opts
+    [ "$rc" = "$want" ] || fail "strict hook $opts, commitward $status: exit $rc, want $want"
+    case "$status" in
+      0 | 1 | 2) printf '%s' "$err" | grep -q "BLOCKED" && fail "strict hook added a block line on $status: $err" ;;
+      *) line="$(printf '%s\n' "$err" | grep "^commitward: BLOCKED (--strict): ")" \
+           || fail "strict hook $status: no block line: $err"
+         [ "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" = 1 ] || fail "more than one block line: $err"
+         printf '%s' "$line" | grep -q "COMMITWARD_HITL=off" || fail "block line names no fix: $line" ;;
+    esac
+  done
+done
+run_hook "$shook" 0 "$fake:$minimal_path"
+[ "$(cat "$FAKE_ARGS")" = "--strict --cached --commit-msg-file $root/msg" ] \
+  || fail "strict hook passed: $(cat "$FAKE_ARGS")"
+
+run_hook "$shook" 0 "$minimal_path"
+[ "$rc" = 2 ] || fail "strict hook, no binary: exit $rc, want 2"
+[ "$(printf '%s\n' "$err" | wc -l | tr -d ' ')" = 1 ] || fail "no-binary message is not one line: $err"
+printf '%s' "$err" | grep -q "not on PATH.*install.*COMMITWARD_HITL=off" \
+  || fail "no-binary message names no fix: $err"
+COMMITWARD_HITL=off run_hook "$shook" 0 "$minimal_path"
+[ "$rc" = 0 ] || fail "the off switch must win over a missing binary: exit $rc"
+
+# the default hook keeps failing open
+run_hook "$root/default-hook" 0 "$minimal_path"
+[ "$rc" = 0 ] || fail "default hook, no binary: exit $rc"
+run_hook "$root/default-hook" 101 "$fake:$minimal_path"
+[ "$rc" = 0 ] || fail "default hook, crashed binary: exit $rc"
+
+# ── Case 15: the closing NOTE and the hooksPath advice match the mode ───────
+r11="$root/strict-nobin"; mkdir -p "$r11"; ( cd "$r11" && git init -q )
+out="$( cd "$r11" && PATH="$minimal_path" bash "$installer" --strict 2>&1 )" \
+  || fail "the strict installer must exit 0 when the binary is absent"
+printf '%s' "$out" | grep -q "BLOCK EVERY COMMIT" || fail "strict NOTE: $out"
+printf '%s' "$out" | grep -q "ALLOW" && fail "strict NOTE claims commits are allowed: $out"
+printf '%s' "$out4" | grep -q "ALLOW EVERY COMMIT" || fail "default NOTE changed: $out4"
+printf '%s' "$out4" | grep -q "BLOCK" && fail "default NOTE claims commits are blocked: $out4"
+out="$( cd "$r7" && PATH="$stubdir:$minimal_path" bash "$installer" --strict 2>&1 )"
+printf '%s' "$out" | grep -q "install-hook.sh --strict 'elsewhere'" \
+  || fail "strict hooksPath advice drops --strict: $out"
+
 echo "PASS: install-hook.sh (fresh, idempotent, foreign-backup, absent-binary notice,"
-echo "      foreign-replacement notice, hooksPath warning fires only when it is true)"
+echo "      foreign-replacement notice, hooksPath warning fires only when it is true, --strict)"
