@@ -112,7 +112,7 @@ this path is silence rather than a wrong answer.
 
 ```toml
 [dependencies]
-commitward = "0.3"
+commitward = "0.4"
 ```
 
 ```rust
