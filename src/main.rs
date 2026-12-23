@@ -48,13 +48,14 @@ OPTIONS:
     -h, --help                Print this help
 
 EXIT CODES:
-    0   no checkpoint fired, all fired checkpoints acknowledged, or any fail-open path
+    0   no checkpoint fired, or any fail-open path
+    1   at least one checkpoint fired and all are acknowledged (the commit may proceed)
     2   at least one checkpoint fired and is unacknowledged (human sign-off required)
    64   usage error (bad flag / missing argument)
 
 SUBCOMMANDS:
     gate    Read a JSON gate request on stdin (diff + registries inlined) and write an
-            ADR-0052 response envelope on stdout — for programmatic/container consumption
+            {schema_version, status, body} envelope on stdout — for programmatic/container use
             (network-free). The block decision is carried in body.exit_class, not the exit code.
 
 Disable entirely with COMMITWARD_HITL=off.";
@@ -73,7 +74,7 @@ fn main() {
 /// `git diff --name-status` output, the commit message, and the checkpoint registries inlined as
 /// YAML — evaluate the checkpoints, and write a `{schema_version, status, body}` envelope on stdout.
 ///
-/// The gate DECISION is carried in `body.exit_class` (0 = pass / all-acked, 2 = unacked fire), NOT
+/// The gate DECISION is carried in `body.exit_class` (0 = none fired, 1 = all acked, 2 = unacked), NOT
 /// the process exit code: the process exits 0 on any successful evaluation, so a consumer's
 /// `ComponentInvoker` never mistakes a fired gate for a transport failure. Only an infrastructure
 /// error (unreadable stdin, malformed request) exits non-zero with a `status:"error"` envelope.

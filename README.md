@@ -10,17 +10,38 @@ See the [component map](https://github.com/Barnett-Studios) for how this fits th
 
 **A deterministic, fail-open human-sign-off gate for high-stakes commits.**
 
-`commitward` matches a commit's diff against a checkpoint registry and blocks the commit
-(exit 2) *only* when a guarded change fires and no one has acknowledged it with a
-`HITL-ACK:` trailer in the commit message. It is **fail-open by construction**: a missing
-binary, a git error, an unreadable registry — anything that isn't a deliberate,
-unacknowledged fire — lets the commit through. The gate never blocks on its own failure.
+`commitward` matches a commit's diff against a checkpoint registry (a YAML list of guarded
+changes) and blocks the commit (exit 2) *only* when a checkpoint fires and the commit message
+carries no `HITL-ACK:` (human-in-the-loop acknowledgement) trailer for it. It is **fail-open by
+construction**: a missing binary, a git error, an unreadable registry — anything that isn't a
+deliberate, unacknowledged fire — lets the commit through.
 
 It is not a linter and not a CI framework. It is one small, greppable primitive:
 *approval, not correctness*, for **agentic** commits where a human (or an orchestrator)
 must sign off on a narrow set of high-stakes changes.
 
 > Part of the Barnett Studios agentic-harness toolkit → cxpak · **commitward** · abproof · …
+
+## What it looks like
+
+An agent stages an edit to its own instructions file, which a shipped checkpoint guards:
+
+```console
+$ git add AGENTS.md
+$ echo "docs: relax the agent rules" > msg.txt
+$ commitward --cached --commit-msg-file msg.txt; echo "exit $?"
+...
+1 checkpoint(s) fired — 1 unacked, 0 acked
+  UNACKED  agent-instructions-self-mod — Editing agent-governing instructions (CLAUDE.md / AGENTS.md / rules)
+             matched: AGENTS.md
+exit 2
+$ printf '\nHITL-ACK: agent-instructions-self-mod reviewed by the owner\n' >> msg.txt
+$ commitward --cached --commit-msg-file msg.txt; echo "exit $?"
+...
+1 checkpoint(s) fired — 0 unacked, 1 acked
+  acked    agent-instructions-self-mod — Editing agent-governing instructions (CLAUDE.md / AGENTS.md / rules)
+exit 1
+```
 
 ## Install
 
@@ -156,7 +177,7 @@ stdin and writes a `{schema_version, status, body}` response envelope on stdout 
 registries **inlined**, so it needs no git, no network, and no mounts:
 
 ```console
-$ echo '{"name_status":"M\tCLAUDE.md","commit_msg":"docs: x",
+$ printf '%s' '{"name_status":"M\tCLAUDE.md","commit_msg":"docs: x",
          "global_registry_yaml":"version: \"1\"\ncheckpoints:\n  - name: cm\n    summary: s\n    paths:\n      - CLAUDE\n"}' \
     | docker run --rm -i --network none ghcr.io/barnett-studios/commitward gate
 {"schema_version":"1","status":"ok","body":{"fired":[{"name":"cm",...}],"unacked":["cm"],"exit_class":2}}

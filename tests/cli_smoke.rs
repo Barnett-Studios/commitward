@@ -645,3 +645,18 @@ fn a_removal_from_a_non_standard_registry_filename_still_fires() {
     assert_eq!(matched, vec!["doomed"], "and name what was removed");
     let _ = base;
 }
+
+/// `--help` documents the exit code a caller sees when every fired checkpoint is acknowledged.
+#[test]
+fn help_lists_the_exit_code_of_an_acknowledged_fire() {
+    let out = Command::new(BIN).arg("--help").output().expect("runs");
+    let help = String::from_utf8(out.stdout).expect("utf-8 help");
+    let line = |code: &str| {
+        help.lines()
+            .find(|l| l.trim_start().starts_with(&format!("{code}   ")))
+            .unwrap_or_else(|| panic!("no line for exit {code} in:\n{help}"))
+            .to_string()
+    };
+    assert!(line("1").contains("acknowledged"), "{}", line("1"));
+    assert!(!line("0").contains("acknowledged"), "{}", line("0"));
+}
