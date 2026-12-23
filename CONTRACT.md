@@ -185,6 +185,10 @@ added lines were never scanned against the denylist and the run exited 0 like an
 (commitward#3). A `+++` header's trailing tab is git's own path delimiter and exactly one is
 stripped — trimming all trailing whitespace ate a space belonging to the path itself. `--no-renames` is deliberate — a rename of a guarded
 file surfaces as delete-old + add-new, so a guard on the *old* path still fires.
+Git's configuration and the repository's attributes do not change what is checked: every file is
+diffed as text, binary ones and submodules included, without color, external diff programs or
+textconv filters. A caller that builds the `diff` of a `gate` request itself should pass the same
+options: `--no-color --no-ext-diff --no-textconv --text --ignore-submodules=none --dst-prefix=b/`.
 
 **Off switch:** `COMMITWARD_HITL=off` → exit 0 unconditionally. Also honoured by the `gate`
 envelope below (commitward#21) — same variable, same binary, so one switch disables both front

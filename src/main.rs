@@ -835,7 +835,11 @@ fn run_git_diff(cwd: &Path, base: Option<&str>, mode: &str) -> std::io::Result<S
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
     cmd.args(["-c", "core.quotePath=false"]);
+    // Neither git's configuration nor the repo's attributes may change what the parsers see:
+    // every file is diffed as text and unfiltered, submodules included, under a fixed prefix.
     cmd.args(["diff", mode, "--diff-filter=ACDMRT", "--no-renames"]);
+    cmd.args(["--no-color", "--no-ext-diff", "--no-textconv", "--text"]);
+    cmd.args(["--ignore-submodules=none", "--dst-prefix=b/"]);
     match base {
         None => {
             cmd.arg("--cached");
