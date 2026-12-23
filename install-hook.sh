@@ -170,5 +170,5 @@ if ! command -v commitward >/dev/null 2>&1; then
     effect="ALLOW"
     if [ "$strict" = 1 ]; then effect="BLOCK"; fi
     echo "commitward: NOTE commitward is not on PATH, so this hook will $effect EVERY COMMIT" >&2
-    echo "commitward: until you install it:  brew install commitward  |  cargo install commitward" >&2
+    echo "commitward: until you install it:  brew install Barnett-Studios/tap/commitward  |  cargo install commitward" >&2
 fi
