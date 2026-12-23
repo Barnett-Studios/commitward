@@ -121,7 +121,7 @@ out4="$( cd "$r3" && PATH="$minimal_path" bash "$installer" 2>&1 )" \
   || fail "the installer must still exit 0 when the binary is absent"
 printf '%s' "$out4" | grep -q "not on PATH" \
   || fail "an absent binary must be reported at install time: $out4"
-printf '%s' "$out4" | grep -qE "cargo install commitward|brew install commitward" \
+printf '%s' "$out4" | grep -qF "brew install Barnett-Studios/tap/commitward  |  cargo install commitward" \
   || fail "the absent-binary message must name the fix: $out4"
 
 # ── Case 5: control — the binary IS present, so the notice must not fire ────

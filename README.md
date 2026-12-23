@@ -52,7 +52,7 @@ commit goes through.
 **1. Install the binary — the hook calls it, and without it the default hook is fail-open:**
 
 ```sh
-brew tap Barnett-Studios/tap && brew install commitward
+brew install Barnett-Studios/tap/commitward
 # or
 cargo install commitward
 ```
