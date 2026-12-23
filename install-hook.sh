@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # install-hook.sh — install the commitward commit-msg hook into a git repo.
 #
-# Idempotent: re-running is a no-op (the hook is rewritten to the same bytes).
+# Usage: install-hook.sh [--strict] [hooks-dir]
+#
+# --strict installs a hook that blocks the commit unless commitward runs and allows it.
+#
+# Idempotent: re-running in the same mode is a no-op (the hook is rewritten to the same bytes).
 # Safe: EVERY pre-existing FOREIGN commit-msg hook is backed up before being replaced —
 # to `commit-msg.pre-commitward`, or to `commit-msg.pre-commitward.<n>` when that name is
 # taken. The message names the file actually written.
 #
-# Hooks dir resolution (in order): first positional arg, then $COMMITWARD_HOOKS_DIR,
+# Hooks dir resolution (in order): first non-option arg, then $COMMITWARD_HOOKS_DIR,
 # then the repo-local hooks dir `$(git rev-parse --git-dir)/hooks`. It deliberately
 # does NOT resolve `core.hooksPath` (which `git rev-parse --git-path hooks` would),
 # so running it inside a repo that inherits a *global* hooks path can never clobber
@@ -15,7 +19,20 @@ set -euo pipefail
 
 MARKER="managed-by: commitward"
 
-hooks_dir="${1:-${COMMITWARD_HOOKS_DIR:-}}"
+strict=0
+dir_arg=""
+for arg in "$@"; do
+    case "$arg" in
+        --strict) strict=1 ;;
+        -*)
+            echo "commitward: unknown option '$arg' (usage: install-hook.sh [--strict] [hooks-dir])" >&2
+            exit 64
+            ;;
+        *) dir_arg="${dir_arg:-$arg}" ;;
+    esac
+done
+
+hooks_dir="${dir_arg:-${COMMITWARD_HOOKS_DIR:-}}"
 warn_hooks_path=0
 if [ -z "$hooks_dir" ]; then
     hooks_dir="$(git rev-parse --git-dir)/hooks"
@@ -45,7 +62,9 @@ if [ "$warn_hooks_path" = 1 ]; then
         if [ "$configured_real" != "$hooks_real" ]; then
             echo "commitward: WARNING core.hooksPath is set to '$configured'; git will NOT run" >&2
             echo "commitward: the repo-local hook being installed. To install into that path" >&2
-            echo "commitward: instead, re-run: install-hook.sh '$configured'" >&2
+            flag=""
+            if [ "$strict" = 1 ]; then flag="--strict "; fi
+            echo "commitward: instead, re-run: install-hook.sh $flag'$configured'" >&2
         fi
     fi
 fi
@@ -83,9 +102,33 @@ fi
 
 # Write atomically (temp file + mv) so an interrupted install can never leave a
 # half-written, unparseable hook — git would treat that as a blocking failure,
-# violating the fail-open guarantee.
+# violating the default hook's fail-open guarantee.
 tmp="$(mktemp "$hooks_dir/.commit-msg.XXXXXX")"
-cat > "$tmp" <<'HOOK'
+if [ "$strict" = 1 ]; then
+    cat > "$tmp" <<'HOOK'
+#!/usr/bin/env bash
+# managed-by: commitward
+# commitward HITL commit-msg hook, strict mode. The commit proceeds only when commitward
+# exits 0 or 1; a missing binary or any other status blocks it. Disable with
+# COMMITWARD_HITL=off. Acknowledge a fire with a `HITL-ACK: <name> <reason>`
+# trailer in the commit message.
+[ "${COMMITWARD_HITL:-on}" = "off" ] && exit 0
+bin="$(command -v commitward 2>/dev/null || true)"
+if [ -z "$bin" ]; then
+    echo "commitward: BLOCKED (--strict): commitward is not on PATH — install it, or set COMMITWARD_HITL=off for one commit" >&2
+    exit 2
+fi
+status=0
+"$bin" --strict --cached --commit-msg-file "$1" || status=$?
+case "$status" in
+    0 | 1) exit 0 ;;
+    2) exit 2 ;;
+esac
+echo "commitward: BLOCKED (--strict): commitward exited $status — fix or upgrade it, or set COMMITWARD_HITL=off for one commit" >&2
+exit 2
+HOOK
+else
+    cat > "$tmp" <<'HOOK'
 #!/usr/bin/env bash
 # managed-by: commitward
 # commitward HITL commit-msg hook. Fail-open by design: any problem (missing
@@ -100,6 +143,7 @@ bin="$(command -v commitward 2>/dev/null || true)"
 [ "$?" = "2" ] && exit 2
 exit 0
 HOOK
+fi
 chmod +x "$tmp"
 mv "$tmp" "$hook"
 echo "commitward: installed commit-msg hook at $hook"
@@ -120,11 +164,11 @@ if [ "$replaced_foreign" = 1 ]; then
     echo "commitward: its policy still applies" >&2
 fi
 
-# Fail-open is right at RUNTIME — a gate that breaks the build because its binary is
-# missing would be worse. It is not right at INSTALL time, where the same expression the
-# hook uses can be evaluated and reported. Still exit 0: the installer must not require the
-# binary, only say when it is not there.
+# The hook's own lookup, evaluated at install time. Exit stays 0: the installer must not
+# require the binary, only say what the hook does without it.
 if ! command -v commitward >/dev/null 2>&1; then
-    echo "commitward: NOTE commitward is not on PATH, so this hook will ALLOW EVERY COMMIT" >&2
+    effect="ALLOW"
+    if [ "$strict" = 1 ]; then effect="BLOCK"; fi
+    echo "commitward: NOTE commitward is not on PATH, so this hook will $effect EVERY COMMIT" >&2
     echo "commitward: until you install it:  brew install commitward  |  cargo install commitward" >&2
 fi

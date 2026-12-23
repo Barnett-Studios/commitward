@@ -3,7 +3,8 @@
 //! registry, and exits 2 only when a checkpoint fires and is not acknowledged by
 //! a `HITL-ACK:` trailer in the commit message. Every infrastructure error
 //! (missing git, unreadable registry, malformed diff) degrades to exit 0 — the
-//! gate never blocks on its own failure.
+//! gate never blocks on its own failure. The one exception is opt-in: under
+//! `--strict`, a check that could not run exits 2.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -45,12 +46,16 @@ OPTIONS:
                               compiled-in shipped baseline if neither is reachable)
     --repo-registry <path>    Repo-local checkpoint overrides (default: .commitward/checkpoints.yaml)
     --format <text|json|markdown>   Output format (default: text)
+    --strict                  Block (exit 2) when the gate cannot check: a registry that cannot
+                              be read, parsed or compiled, a named registry that is missing, a
+                              failed git diff, or an unresolvable base for checkpoint-removed
     -h, --help                Print this help
 
 EXIT CODES:
     0   no checkpoint fired, or any fail-open path
     1   at least one checkpoint fired and all are acknowledged (the commit may proceed)
-    2   at least one checkpoint fired and is unacknowledged (human sign-off required)
+    2   at least one checkpoint fired and is unacknowledged (human sign-off required),
+        or --strict and the gate could not check
    64   usage error (bad flag / missing argument)
 
 SUBCOMMANDS:
@@ -486,6 +491,7 @@ fn run() -> i32 {
     let mut registry: Option<PathBuf> = None;
     let mut repo_registry: Option<PathBuf> = None;
     let mut format = String::from("text");
+    let mut strict = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -495,6 +501,7 @@ fn run() -> i32 {
                 return 0;
             }
             "--cached" => cached = true,
+            "--strict" => strict = true,
             "--base" => {
                 i += 1;
                 match args.get(i) {
@@ -543,7 +550,12 @@ fn run() -> i32 {
         return 0;
     }
 
-    let repo_root = git_toplevel().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let toplevel = git_toplevel();
+    let repo_root = toplevel
+        .clone()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+    // Why the gate could not check; filled only under `--strict`, and any entry blocks.
+    let mut blocked: Vec<String> = Vec::new();
 
     // ── Registries: global baseline + repo overrides, merged. ──────────────
     //
@@ -559,7 +571,13 @@ fn run() -> i32 {
     // applies, which the checkpoint_removed suffix rule already covers without this check.
     let global_path_named = !used_default_path;
     let global_path = registry.unwrap_or_else(default_registry);
-    let global_cps = if !global_path.exists() {
+    // Under `--strict` a path that cannot be stat'ed goes to the loader, which reports why.
+    let global_absent = if strict {
+        matches!(global_path.try_exists(), Ok(false))
+    } else {
+        !global_path.exists()
+    };
+    let global_cps = if global_absent {
         if used_default_path {
             eprintln!(
                 "commitward: NOTE global checkpoint registry not found at {} — using the \
@@ -574,17 +592,23 @@ fn run() -> i32 {
                 vec![]
             })
         } else {
-            eprintln!(
-                "commitward: WARNING global checkpoint registry not found at {} — \
-                 global baseline INACTIVE (only repo-local overrides apply). Pass --registry or \
-                 set COMMITWARD_REGISTRY. (fail-open: continuing)",
-                global_path.display()
-            );
+            if !strict {
+                eprintln!(
+                    "commitward: WARNING global checkpoint registry not found at {} — \
+                     global baseline INACTIVE (only repo-local overrides apply). Pass --registry \
+                     or set COMMITWARD_REGISTRY. (fail-open: continuing)",
+                    global_path.display()
+                );
+            }
             vec![]
         }
     } else {
         match load_checkpoints(&global_path) {
             Ok(c) => c,
+            Err(e) if strict => {
+                blocked.push(format!("global registry cannot be read or parsed: {e}"));
+                vec![]
+            }
             Err(e) => {
                 eprintln!(
                     "commitward: registry load error (fail-open): {}: {e}",
@@ -599,6 +623,10 @@ fn run() -> i32 {
     let repo_path = repo_registry.unwrap_or_else(|| repo_root.join(".commitward/checkpoints.yaml"));
     let repo_cps = match load_checkpoints(&repo_path) {
         Ok(c) => c,
+        Err(e) if strict => {
+            blocked.push(format!("repo registry cannot be read or parsed: {e}"));
+            vec![]
+        }
         Err(e) => {
             eprintln!(
                 "commitward: registry load error (fail-open): {}: {e}",
@@ -608,8 +636,24 @@ fn run() -> i32 {
         }
     };
 
+    if strict {
+        for (side, path, named) in [
+            ("global", &global_path, global_path_named),
+            ("repo", &repo_path, repo_path_named),
+        ] {
+            // Only an unnamed default may be absent; a dangling symlink is not absent.
+            if matches!(path.try_exists(), Ok(false)) && (named || path.is_symlink()) {
+                blocked.push(format!("{side} registry not found at {}", path.display()));
+            }
+        }
+    }
+
     let compiled = match compile(merge(global_cps, repo_cps)) {
         Ok(c) => c,
+        Err(e) if strict => {
+            blocked.push(format!("the merged registry does not compile: {e}"));
+            return strict_block(&blocked, &format);
+        }
         Err(e) => {
             eprintln!("commitward: registry compile error (fail-open): {e}");
             return 0;
@@ -622,16 +666,29 @@ fn run() -> i32 {
     } else {
         Some(base_ref.as_str())
     };
-    let files: Vec<FileEntry> = match git_diff_name_status(&repo_root, base_or_cached) {
+    let files: Vec<FileEntry> = match git_diff_name_status(&repo_root, base_or_cached, strict) {
         Ok(out) => parse_name_status(&out),
+        Err(e) if strict => {
+            blocked.push(match &toplevel {
+                Err(why) => format!("git diff --name-status failed: {why}"),
+                Ok(_) => first_line(&e.to_string()),
+            });
+            return strict_block(&blocked, &format);
+        }
         Err(e) => {
             eprintln!("commitward: git diff failed (fail-open): {e}");
             return 0;
         }
     };
-    let added = git_diff_unified0(&repo_root, base_or_cached)
-        .map(|out| parse_added_lines(&out))
-        .unwrap_or_default();
+    let added = match git_diff_unified0(&repo_root, base_or_cached, strict) {
+        Ok(out) => parse_added_lines(&out),
+        Err(e) => {
+            if strict {
+                blocked.push(first_line(&e.to_string()));
+            }
+            Default::default()
+        }
+    };
 
     // ── Base checkpoint names for checkpoint-removed detection. ─────────────
     // Read each registry as it stood at the base ref; a checkpoint that exists at base but
@@ -697,6 +754,20 @@ fn run() -> i32 {
     } else {
         None
     };
+
+    // A repository with no commits has nothing a first commit could have removed.
+    if strict
+        && base_arg.is_none()
+        && checkpoint_removed_is_compiled(&compiled)
+        && !(cached && has_no_commits(&repo_root))
+    {
+        blocked.push(format!(
+            "checkpoint-removed guard could not run: {name_ref} does not resolve to a commit"
+        ));
+    }
+    if !blocked.is_empty() {
+        return strict_block(&blocked, &format);
+    }
 
     // The registries in play, so a `$COMMITWARD_REGISTRY` under a non-standard name is still
     // recognised as a registry when it changes (the library's fallback only knows the
@@ -784,6 +855,35 @@ fn run() -> i32 {
     exit_class(fired.len(), unacked.len())
 }
 
+/// Report a `--strict` block: one stderr line and, under `--format json`, one object with the
+/// usual keys plus `blocked`. No acknowledgement applies to it.
+fn strict_block(reasons: &[String], format: &str) -> i32 {
+    // Registry errors can span lines.
+    let reason = reasons
+        .join("; ")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!(
+        "commitward: BLOCKED (--strict): {reason} — fix the cause, or set COMMITWARD_HITL=off \
+         for one commit"
+    );
+    if format == "json" {
+        let obj = serde_json::json!({
+            "fired": [], "acked": [], "unacked": [], "warnings": [],
+            "guard_unverified": false, "blocked": reason,
+        });
+        println!("{obj:#}");
+    }
+    2
+}
+
+fn first_line(message: &str) -> String {
+    message.lines().next().unwrap_or_default().to_string()
+}
+
 fn usage_err(msg: &str) -> i32 {
     eprintln!("commitward: {msg}");
     eprintln!("{USAGE}");
@@ -804,34 +904,40 @@ fn default_registry() -> PathBuf {
     PathBuf::from("checkpoints.yaml")
 }
 
-fn git_toplevel() -> Option<PathBuf> {
+/// The work tree root, or why git could not name one.
+fn git_toplevel() -> Result<PathBuf, String> {
     let out = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
-        .ok()?;
+        .map_err(|e| format!("cannot run git: {e}"))?;
     if !out.status.success() {
-        return None;
+        return Err(first_line(&String::from_utf8_lossy(&out.stderr)));
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() {
-        None
+        Err("git named no work tree".to_string())
     } else {
-        Some(PathBuf::from(s))
+        Ok(PathBuf::from(s))
     }
 }
 
-fn git_diff_name_status(cwd: &Path, base: Option<&str>) -> std::io::Result<String> {
-    run_git_diff(cwd, base, "--name-status")
+fn git_diff_name_status(cwd: &Path, base: Option<&str>, strict: bool) -> std::io::Result<String> {
+    run_git_diff(cwd, base, "--name-status", strict)
 }
 
-fn git_diff_unified0(cwd: &Path, base: Option<&str>) -> std::io::Result<String> {
-    run_git_diff(cwd, base, "--unified=0")
+fn git_diff_unified0(cwd: &Path, base: Option<&str>, strict: bool) -> std::io::Result<String> {
+    run_git_diff(cwd, base, "--unified=0", strict)
 }
 
 /// Shell `git diff` with the same flags commitward uses: `--no-renames`
 /// (renames surface as D+A so a guarded *old* path still fires) and
-/// `--diff-filter=ACDMRT`. `unknown/bad revision` degrades to empty output.
-fn run_git_diff(cwd: &Path, base: Option<&str>, mode: &str) -> std::io::Result<String> {
+/// `--diff-filter=ACDMRT`. Unless `strict`, `unknown/bad revision` degrades to empty output.
+fn run_git_diff(
+    cwd: &Path,
+    base: Option<&str>,
+    mode: &str,
+    strict: bool,
+) -> std::io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
     cmd.args(["-c", "core.quotePath=false"]);
@@ -851,7 +957,7 @@ fn run_git_diff(cwd: &Path, base: Option<&str>, mode: &str) -> std::io::Result<S
     let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("unknown revision") || stderr.contains("bad revision") {
+        if !strict && (stderr.contains("unknown revision") || stderr.contains("bad revision")) {
             return Ok(String::new());
         }
         return Err(std::io::Error::other(format!(
@@ -909,6 +1015,16 @@ fn git_rev_parse_commit(cwd: &Path, gitref: &str) -> bool {
         ])
         .output()
         .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// True only when git answers that no ref reaches a commit.
+fn has_no_commits(cwd: &Path) -> bool {
+    Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-list", "-n", "1", "--all"])
+        .output()
+        .map(|o| o.status.success() && o.stdout.is_empty())
         .unwrap_or(false)
 }
 

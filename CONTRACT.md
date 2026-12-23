@@ -7,13 +7,33 @@ fail-open guarantee.
 
 ## The fail-open guarantee (non-negotiable)
 
-> An absent, broken, or misconfigured commitward **degrades**, it never blocks. The only
-> outcome that blocks a commit is a *deliberate* fired-and-unacknowledged checkpoint
+> By default, an absent, broken, or misconfigured commitward **degrades**, it never blocks. The
+> only outcome that blocks a commit is a *deliberate* fired-and-unacknowledged checkpoint
 > (exit 2). Every infrastructure failure — missing binary, missing/unreadable/malformed
 > registry, git not present, unknown base ref, malformed diff — resolves to **exit 0**
 > (allow), emitting a diagnostic to stderr rather than failing silently.
 
 This is deliberate: correctness never depends on the gate being present or healthy.
+
+**One opt-in exception: `--strict`.** With the flag, a check that could not run blocks: exit 2 and
+one stderr line, `commitward: BLOCKED (--strict): <reason>`. It blocks on exactly these:
+
+1. a global or repo registry file that exists but cannot be read or parsed (a dangling symlink
+   counts);
+2. a registry named with `--registry`, `$COMMITWARD_REGISTRY` or `--repo-registry` that does not
+   exist;
+3. a merged registry that does not compile;
+4. a failed `git diff --name-status` (not a repository, unknown base ref, git missing);
+5. a failed `git diff --unified=0`;
+6. a compiled `checkpoint_removed` guard whose base ref does not resolve to a commit.
+
+It still allows: an absent registry at a default location (the compiled-in baseline, or no repo
+rules); `--cached` in a repository with no commits yet; and everything under
+`COMMITWARD_HITL=off`. The `gate` subcommand takes no flags and is unaffected. A `HITL-ACK:` line
+never lifts a strict block, because the check did not run.
+
+`install-hook.sh --strict` adds one rule in the hook itself: it also blocks (exit 2) when the
+binary is missing or ends with anything other than 0 or 1, a signal included.
 
 **Fail-open is not fail-silent.** A gate that cannot evaluate must say so; a check that did not run
 must never be reported as a check that passed. Concretely (commitward#7):
@@ -160,6 +180,7 @@ commitward [OPTIONS]
 | `--commit-msg-file <path>` | — | file holding the commit message to scan for `HITL-ACK:` trailers |
 | `--registry <path>` | `$COMMITWARD_REGISTRY`, else `checkpoints.yaml` beside the binary, else the compiled-in shipped baseline if neither is reachable | global checkpoint baseline |
 | `--repo-registry <path>` | `.commitward/checkpoints.yaml` | repo-local overrides (override global by name) |
+| `--strict` | off | exit 2 when the gate cannot check (see [the fail-open guarantee](#the-fail-open-guarantee-non-negotiable)) |
 
 The compiled-in fallback (commitward#30) applies ONLY when neither `--registry` nor
 `$COMMITWARD_REGISTRY` was given at all — an explicit path that happens to be missing still
@@ -173,7 +194,7 @@ with no way to reach them short of a container (which bakes the file in and sets
 Both registry paths, plus the installed `commit-msg` hook and `install-hook.sh`, are guarded by the
 default `gate-self-mod` checkpoint. A registry located via `$COMMITWARD_REGISTRY` cannot be matched
 by a static pattern — add its path to `gate-self-mod` yourself if you use that variable.
-| `--format <text\|json\|markdown>` | `text` | output format. `json` is `{fired, acked, unacked, warnings, guard_unverified}` — `warnings` names the guards that could not run, matching the `gate` envelope's `body.warnings`; `guard_unverified` matches `body.guard_unverified` (commitward#24) |
+| `--format <text\|json\|markdown>` | `text` | output format. `json` is `{fired, acked, unacked, warnings, guard_unverified}` — `warnings` names the guards that could not run, matching the `gate` envelope's `body.warnings`; `guard_unverified` matches `body.guard_unverified` (commitward#24). A `--strict` block prints the same object with empty values plus `blocked`, the reason; `blocked` appears in no other report |
 | `-h`, `--help` | — | usage |
 
 **Diff semantics:** commitward shells `git diff -c core.quotePath=false --<mode>
@@ -201,8 +222,8 @@ infrastructure-error path. `body.bypassed` is the machine-readable form of the s
 ordinary clean pass unless a consumer parses the English in `warnings`. Only the exact value
 `off` triggers it — `OFF`, `0`, `true`, and any other spelling evaluate normally.
 
-**Exit codes:** `0` none-fired-or-fail-open · `1` fired+all-acked · `2` fired+unacked ·
-`64` usage error.
+**Exit codes:** `0` none-fired-or-fail-open · `1` fired+all-acked · `2` fired+unacked, or a
+`--strict` block · `64` usage error.
 
 ## Front door 2 — Library crate
 

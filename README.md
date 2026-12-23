@@ -14,7 +14,8 @@ See the [component map](https://github.com/Barnett-Studios) for how this fits th
 changes) and blocks the commit (exit 2) *only* when a checkpoint fires and the commit message
 carries no `HITL-ACK:` (human-in-the-loop acknowledgement) trailer for it. It is **fail-open by
 construction**: a missing binary, a git error, an unreadable registry — anything that isn't a
-deliberate, unacknowledged fire — lets the commit through.
+deliberate, unacknowledged fire — lets the commit through. The one exception is opt-in:
+[strict mode](#strict-mode).
 
 It is not a linter and not a CI framework. It is one small, greppable primitive:
 *approval, not correctness*, for **agentic** commits where a human (or an orchestrator)
@@ -43,12 +44,12 @@ $ commitward --cached --commit-msg-file msg.txt; echo "exit $?"
 exit 1
 ```
 
-Exit 1 means every fired checkpoint is acknowledged. The git hook blocks only on exit 2, so this
+Exit 1 means every fired checkpoint is acknowledged. The git hook blocks on exit 2, not 1, so this
 commit goes through.
 
 ## Install
 
-**1. Install the binary — the hook calls it, and is fail-open without it:**
+**1. Install the binary — the hook calls it, and without it the default hook is fail-open:**
 
 ```sh
 brew tap Barnett-Studios/tap && brew install commitward
@@ -68,9 +69,11 @@ so the floor is pinned rather than inherited from whatever the CI runner's own g
 # (commitward-<version>/install-hook.sh) and in this repo — `cargo install` places only
 # the binary on PATH, so run it by path from a checkout:
 /path/to/commitward/install-hook.sh
+# or, to block when the gate cannot check (see Strict mode):
+/path/to/commitward/install-hook.sh --strict
 ```
 
-The order matters. The hook is **fail-open by design** — a missing binary, a git error or an
+The order matters. The default hook is **fail-open by design** — a missing binary, a git error or an
 unreadable registry all allow the commit — so a hook installed before the binary exists
 allows *every* commit while looking installed. The installer says so when it happens, and
 also when it has replaced a pre-existing `commit-msg` hook (backed up to
@@ -115,6 +118,24 @@ commitward = "0.3"
 ```rust
 use commitward::{compile, detect, exit_class, load_checkpoints, merge};
 ```
+
+## Strict mode
+
+`--strict` is opt-in. With it, commitward blocks (exit 2) when it could not do its job:
+
+- a registry file exists but cannot be read or parsed;
+- a registry named with `--registry`, `$COMMITWARD_REGISTRY` or `--repo-registry` does not exist;
+- the merged registry does not compile;
+- `git diff` fails (not a repository, unknown base ref, git missing);
+- the `checkpoint-removed` guard is on and the base ref does not resolve. A `--cached` run in a
+  repository with no commits yet is allowed.
+
+The reason goes to stderr on one `commitward: BLOCKED (--strict): …` line. A `HITL-ACK:` trailer
+does not lift it: fix the cause, or set `COMMITWARD_HITL=off` for one commit.
+
+`install-hook.sh --strict` installs a hook that passes the flag and also blocks when the
+`commitward` binary is missing or exits with anything other than 0 or 1. Re-run the installer
+with or without `--strict` to switch modes.
 
 ## The registry — `checkpoints.yaml`
 
@@ -166,9 +187,9 @@ exit **0** (nothing fired). Only exit 2 blocks.
 
 | Code | Meaning |
 |---|---|
-| `0` | no checkpoint fired — or any fail-open path (missing git/registry, parse error) |
+| `0` | no checkpoint fired — or any fail-open path (missing git/registry, parse error), without `--strict` |
 | `1` | at least one checkpoint fired and **all** fired checkpoints are acknowledged |
-| `2` | at least one checkpoint fired and is **unacknowledged** — human sign-off required |
+| `2` | at least one checkpoint fired and is **unacknowledged** — human sign-off required; or, with `--strict`, the gate could not check |
 | `64` | usage error (bad flag / missing argument) |
 
 See [`CONTRACT.md`](CONTRACT.md) for the full interface and the fail-open guarantee.
