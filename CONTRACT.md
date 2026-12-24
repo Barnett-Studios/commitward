@@ -198,6 +198,7 @@ default `gate-self-mod` checkpoint. A registry located via `$COMMITWARD_REGISTRY
 by a static pattern — add its path to `gate-self-mod` yourself if you use that variable.
 | `--format <text\|json\|markdown>` | `text` | output format. `json` is `{fired, acked, unacked, warnings, guard_unverified}` — `warnings` names the guards that could not run, matching the `gate` envelope's `body.warnings`; `guard_unverified` matches `body.guard_unverified` (commitward#24). A `--strict` block prints the same object with empty values plus `blocked`, the reason; `blocked` appears in no other report |
 | `-h`, `--help` | — | usage |
+| `-V`, `--version` | — | first argument only: print `commitward <version>` and exit 0 |
 
 **Diff semantics:** commitward shells `git diff -c core.quotePath=false --<mode>
 --diff-filter=ACDMRT --no-renames`. `core.quotePath=false` stops git escaping bytes ≥ 0x80 and **only**

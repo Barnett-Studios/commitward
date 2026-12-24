@@ -188,10 +188,12 @@ exit **0** (nothing fired). Only exit 2 blocks.
 
 | Code | Meaning |
 |---|---|
-| `0` | no checkpoint fired — or any fail-open path (missing git/registry, parse error), without `--strict` |
+| `0` | no checkpoint fired — or any fail-open path (missing git/registry, parse error), without `--strict`; also `--help` / `--version` |
 | `1` | at least one checkpoint fired and **all** fired checkpoints are acknowledged |
 | `2` | at least one checkpoint fired and is **unacknowledged** — human sign-off required; or, with `--strict`, the gate could not check |
 | `64` | usage error (bad flag / missing argument) |
+
+`commitward --version` (or `-V`) prints `commitward <version>` and exits 0.
 
 See [`CONTRACT.md`](CONTRACT.md) for the full interface and the fail-open guarantee.
 
