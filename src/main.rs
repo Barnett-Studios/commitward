@@ -50,6 +50,7 @@ OPTIONS:
                               be read, parsed or compiled, a named registry that is missing, a
                               failed git diff, or an unresolvable base for checkpoint-removed
     -h, --help                Print this help
+    -V, --version             Print the version (first argument only)
 
 EXIT CODES:
     0   no checkpoint fired, or any fail-open path
@@ -68,8 +69,16 @@ Disable entirely with COMMITWARD_HITL=off.";
 fn main() {
     // The `gate` envelope subcommand (ADR-0052) is intercepted before flag parsing; every other
     // invocation is the native git-reading CLI below.
-    if std::env::args().nth(1).as_deref() == Some("gate") {
-        std::process::exit(run_gate());
+    match std::env::args().nth(1).as_deref() {
+        Some("gate") => std::process::exit(run_gate()),
+        Some("--version" | "-V") => {
+            let _ = writeln!(
+                std::io::stdout(),
+                concat!("commitward ", env!("CARGO_PKG_VERSION"))
+            );
+            std::process::exit(0);
+        }
+        _ => {}
     }
     let code = run();
     std::process::exit(code);
